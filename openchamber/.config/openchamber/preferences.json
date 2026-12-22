@@ -143,9 +143,9 @@
       }
     },
     "lastUsedEfforts": {
-      "updatedAt": 1797953762333,
+      "updatedAt": 1797955050761,
       "value": {
-        "deepseek/deepseek-flash": "low"
+        "deepseek/deepseek-flash": "high"
       }
     },
     "showDeletionDialog": {
