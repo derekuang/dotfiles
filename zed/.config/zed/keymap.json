@@ -23,6 +23,22 @@
     "bindings": {
       "ctrl-shift-w": "pane::CloseActiveItem",
       "ctrl-b": "workspace::ToggleLeftDock",
+      "ctrl-r": "workspace::ToggleRightDock",
+    },
+  },
+  {
+    "context": "Editor",
+    "bindings": {
+      "alt-g d": "git::Diff",
+      "alt-g g": "git_graph::Open",
+      "alt-g h": "git::FileHistory",
+      "alt-g t": "editor::ToggleAllDiffHunks",
+    },
+  },
+  {
+    "context": "GitPanel",
+    "bindings": {
+      "enter": "git::ViewFile",
     },
   },
   {
@@ -52,13 +68,6 @@
       "shift-l": "vim::WindowBottom",
       "shift-h": "vim::WindowTop",
       "shift-x": "vim::ToggleVisualLine",
-    },
-  },
-  {
-    "context": "Terminal",
-    "bindings": {
-      "ctrl-b": ["terminal::SendKeystroke", "ctrl-b"],
-      "ctrl-k": ["terminal::SendKeystroke", "ctrl-k"],
     },
   },
 ]
