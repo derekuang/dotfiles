@@ -70,4 +70,10 @@
       "shift-x": "vim::ToggleVisualLine",
     },
   },
+  {
+    "context": "Terminal",
+    "bindings": {
+      "ctrl-enter": ["terminal::SendKeystroke", "alt-enter"]
+    }
+  }
 ]
