@@ -11,8 +11,6 @@
   },
   "keybinds": {
     "session.tab.next": "alt+.",
-    "session.tab.previous": { "key": { "name": ",", "meta": true } },
-    "input.newline": "return",
-    "input.submit": "ctrl+return, alt+return"
+    "session.tab.previous": { "key": { "name": ",", "meta": true } }
   }
 }
