@@ -1,12 +1,13 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createSignal, For, onCleanup } from "solid-js"
-import { spawn } from "node:child_process"
-import { createHash, randomBytes, randomUUID } from "node:crypto"
+import { createHash, createHmac, randomUUID } from "node:crypto"
+import { readFile } from "node:fs/promises"
+import { homedir } from "node:os"
+import { join } from "node:path"
 
-const ALIBABA_AUTH_URL = "https://t.qianwenai.com"
-const ALIBABA_API_URL = "https://cli.qianwenai.com"
-const ALIBABA_CS_DATA_URL = "https://cs-data.qianwenai.com"
-const ALIBABA_USER_AGENT = "qianwen-cli/1.15.0"
+const ALIBABA_BAILIAN_GATEWAY_URL = "https://bailian-cs.console.aliyun.com"
+const ALIBABA_AKSK_TOKEN_HOST = "modelstudio.cn-beijing.aliyuncs.com"
+const ALIBABA_AKSK_TOKEN_PATH = "/modelstudio/cli/generateAccessToken"
 const ALIBABA_SOLO_COMMODITY = "sfm_tokenplansolo_public_cn"
 const ALIBABA_REFRESH_MS = 10_000
 const ALIBABA_TOKEN_CACHE_MS = 10 * 60_000
@@ -23,10 +24,15 @@ const PLAN_NAMES: Record<string, string> = {
   pro: "Pro",
 }
 
-export type AlibabaAuthState = {
-  alibabaAccessToken: string
-  alibabaExpiresAt: string
-  alibabaUser: string
+type AliyunCredentials = {
+  accessKeyId: string
+  accessKeySecret: string
+  securityToken?: string
+}
+
+type CliTokenSource = {
+  cacheKey: string
+  mint: () => Promise<string>
 }
 
 type AlibabaSubscription = {
@@ -49,13 +55,20 @@ type AlibabaUsage = {
   per5HourResetTime?: number
 }
 
-class AuthError extends Error {}
+class CredentialError extends Error {
+  readonly hint: string
+  constructor(message: string, hint = "check ~/.secrets/aliyun-ak/sk") {
+    super(message)
+    this.hint = hint
+  }
+}
+class NotConfiguredError extends Error {}
 class GatewayLoginError extends Error {}
 
-let cliTokenCache: { token: string; accessToken: string; expiresAt: number } | undefined
-let cliTokenPending: Promise<string> | undefined
+let cliTokenCache: { token: string; cacheKey: string; expiresAt: number } | undefined
+let cliTokenPending: { cacheKey: string; promise: Promise<string> } | undefined
 
-export function resetAlibabaAuthCache() {
+function resetCliTokenCache() {
   cliTokenCache = undefined
   cliTokenPending = undefined
 }
@@ -77,6 +90,14 @@ function formatDate(ms: number) {
   const date = new Date(ms)
   const pad = (value: number) => String(value).padStart(2, "0")
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+function sha256Hex(input: string) {
+  return createHash("sha256").update(input, "utf8").digest("hex")
+}
+
+function hmacSha256Hex(secret: string, input: string) {
+  return createHmac("sha256", secret).update(input, "utf8").digest("hex")
 }
 
 function findString(value: unknown, key: string): string | undefined {
@@ -102,58 +123,216 @@ function alibabaLoginError(value: unknown) {
   return /NotLogined|NeedLogin|ConsoleNeedLogin|NotAuthenticated|AUTH_REQUIRED|CS_DATA_AUTH_REQUIRED/i.test(text)
 }
 
-async function mintAlibabaCliToken(accessToken: string, force = false) {
+function pickString(record: Record<string, unknown>, keys: string[]) {
+  for (const key of keys) {
+    const value = record[key]
+    if (typeof value === "string" && value.trim()) return value.trim()
+  }
+}
+
+function credentialsFromRecord(record: Record<string, unknown>): AliyunCredentials | undefined {
+  const accessKeyId = pickString(record, [
+    "accessKeyId",
+    "accessKey",
+    "AccessKeyId",
+    "ALIBABA_CLOUD_ACCESS_KEY_ID",
+    "ALIYUN_ACCESS_KEY_ID",
+  ])
+  const accessKeySecret = pickString(record, [
+    "accessKeySecret",
+    "secretKey",
+    "AccessKeySecret",
+    "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+    "ALIYUN_ACCESS_KEY_SECRET",
+  ])
+  if (!accessKeyId || !accessKeySecret) return undefined
+  const securityToken = pickString(record, [
+    "securityToken",
+    "stsToken",
+    "SecurityToken",
+    "ALIBABA_CLOUD_SECURITY_TOKEN",
+  ])
+  return { accessKeyId, accessKeySecret, ...(securityToken ? { securityToken } : {}) }
+}
+
+function credentialsFromEnv(): AliyunCredentials | undefined {
+  const accessKeyId =
+    process.env.ALIBABA_CLOUD_ACCESS_KEY_ID?.trim() || process.env.ALIYUN_ACCESS_KEY_ID?.trim()
+  const accessKeySecret =
+    process.env.ALIBABA_CLOUD_ACCESS_KEY_SECRET?.trim() || process.env.ALIYUN_ACCESS_KEY_SECRET?.trim()
+  if (!accessKeyId || !accessKeySecret) return undefined
+  const securityToken =
+    process.env.ALIBABA_CLOUD_SECURITY_TOKEN?.trim() || process.env.ALIYUN_SECURITY_TOKEN?.trim()
+  return { accessKeyId, accessKeySecret, ...(securityToken ? { securityToken } : {}) }
+}
+
+async function readSecretFile(name: string) {
+  try {
+    const value = (await readFile(join(homedir(), ".secrets", name), "utf8")).trim()
+    return value || undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function loadAliyunCredentials(): Promise<AliyunCredentials | undefined> {
+  const fromEnv = credentialsFromEnv()
+  if (fromEnv) return fromEnv
+
+  const [accessKeyIdFile, accessKeySecretFile, securityTokenFile] = await Promise.all([
+    readSecretFile("aliyun-ak"),
+    readSecretFile("aliyun-sk"),
+    readSecretFile("aliyun-sts-token"),
+  ])
+  if (accessKeyIdFile && accessKeySecretFile) {
+    return {
+      accessKeyId: accessKeyIdFile,
+      accessKeySecret: accessKeySecretFile,
+      ...(securityTokenFile ? { securityToken: securityTokenFile } : {}),
+    }
+  }
+
+  let raw: string | undefined
+  try {
+    raw = (await readFile(join(homedir(), ".secrets", "aliyun"), "utf8")).trim()
+  } catch {
+    return undefined
+  }
+  if (!raw) return undefined
+
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const creds = credentialsFromRecord(parsed as Record<string, unknown>)
+      if (creds) return creds
+    }
+  } catch {
+    // allow KEY=value format below
+  }
+
+  const record: Record<string, unknown> = {}
+  for (const line of raw.split(/\r?\n/)) {
+    const match = /^\s*(?:export\s+)?([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$/.exec(line)
+    if (!match) continue
+    let value = match[2].trim()
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1)
+    }
+    record[match[1]] = value
+  }
+  return credentialsFromRecord(record)
+}
+
+async function mintAlibabaCliTokenWithAksk(creds: AliyunCredentials): Promise<string> {
+  const method = "POST"
+  const body = ""
+  const bodyHash = sha256Hex(body)
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    host: ALIBABA_AKSK_TOKEN_HOST,
+    "x-acs-action": "GenerateCLIAccessToken",
+    "x-acs-content-sha256": bodyHash,
+    "x-acs-date": new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+    "x-acs-signature-nonce": randomUUID(),
+    "x-acs-version": "2026-02-10",
+  }
+  if (creds.securityToken) headers["x-acs-security-token"] = creds.securityToken
+
+  const signedNames = Object.keys(headers)
+    .filter((name) => name === "host" || name === "content-type" || name.startsWith("x-acs-"))
+    .sort()
+  const canonicalHeaders = signedNames.map((name) => `${name}:${headers[name]}`).join("\n") + "\n"
+  const signedHeaders = signedNames.join(";")
+  const canonicalRequest = [method, ALIBABA_AKSK_TOKEN_PATH, "", canonicalHeaders, signedHeaders, bodyHash].join(
+    "\n",
+  )
+  const stringToSign = "ACS3-HMAC-SHA256\n" + sha256Hex(canonicalRequest)
+  const signature = hmacSha256Hex(creds.accessKeySecret, stringToSign)
+  const authorization =
+    `ACS3-HMAC-SHA256 Credential=${creds.accessKeyId},SignedHeaders=${signedHeaders},Signature=${signature}`
+
+  const response = await fetch(`https://${ALIBABA_AKSK_TOKEN_HOST}${ALIBABA_AKSK_TOKEN_PATH}`, {
+    method,
+    headers: { ...headers, Authorization: authorization },
+  })
+  const text = await response.text()
+  let payload: unknown
+  try {
+    payload = JSON.parse(text)
+  } catch {
+    payload = undefined
+  }
+
+  const token = payload ? findString(payload, "cliAccessToken") : undefined
+  if (response.ok && token) return token
+
+  const authFailed =
+    response.status === 401 ||
+    response.status === 403 ||
+    /NoPermission|AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|InvalidSecurityToken|ExpiredSecurityToken|Forbidden|Unauthorized|AuthFailure/i.test(
+      text,
+    )
+  if (authFailed) {
+    if (/NoPermission|AccessDenied/i.test(text)) {
+      const authAction = /<AuthAction>([^<]*)<\/AuthAction>/i.exec(text)?.[1]?.trim()
+      throw new CredentialError("AK/SK permission denied", `add ${authAction || "modelstudio:GenerateCLIAccessToken"}`)
+    }
+    throw new CredentialError("AK/SK rejected")
+  }
+  if (!response.ok) throw new Error(`Alibaba auth API ${response.status}`)
+  throw new CredentialError("AK/SK rejected")
+}
+
+async function getAlibabaCliToken(source: CliTokenSource, force = false) {
   if (!force) {
     if (
       cliTokenCache &&
-      cliTokenCache.accessToken === accessToken &&
+      cliTokenCache.cacheKey === source.cacheKey &&
       cliTokenCache.expiresAt > Date.now()
     ) {
       return cliTokenCache.token
     }
-    if (cliTokenPending) return cliTokenPending
+    if (cliTokenPending && cliTokenPending.cacheKey === source.cacheKey) {
+      return cliTokenPending.promise
+    }
   } else {
-    resetAlibabaAuthCache()
+    resetCliTokenCache()
   }
 
-  const task = (async () => {
-    const response = await fetch(`${ALIBABA_API_URL}/data/v2/api.json`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "User-Agent": ALIBABA_USER_AGENT,
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify({
-        product: "ModelStudioRegional",
-        action: "GenerateCLIAccessToken",
-        region: "cn-beijing",
-        params: {},
-        version: "2026-02-10",
-      }),
-    })
-
-    const text = await response.text()
-    if (response.status === 401 || response.status === 403) throw new AuthError("session expired")
-    let payload: unknown
-    try {
-      payload = JSON.parse(text)
-    } catch {
-      throw new Error(`Alibaba auth API ${response.status}`)
-    }
-    if (!response.ok || alibabaLoginError(payload)) throw new AuthError("session expired")
-
-    const token = findString(payload, "cliAccessToken")
-    if (!token) throw new AuthError("session expired")
-    cliTokenCache = { token, accessToken, expiresAt: Date.now() + ALIBABA_TOKEN_CACHE_MS }
+  const promise = source.mint().then((token) => {
+    cliTokenCache = { token, cacheKey: source.cacheKey, expiresAt: Date.now() + ALIBABA_TOKEN_CACHE_MS }
     return token
-  })()
-
-  cliTokenPending = task
+  })
+  const pending = { cacheKey: source.cacheKey, promise }
+  cliTokenPending = pending
   try {
-    return await task
+    return await promise
   } finally {
-    if (cliTokenPending === task) cliTokenPending = undefined
+    if (cliTokenPending === pending) cliTokenPending = undefined
+  }
+}
+
+function gatewayCredentialError(code: string, errorMsg: string) {
+  if (/NotAuthorised|NotAuthorized/i.test(code)) {
+    return new CredentialError("AK/SK not in Bailian workspace", "join workspace in Bailian console")
+  }
+  if (/NoPermission|AccessDenied/i.test(code)) {
+    let policies: string[] = []
+    try {
+      const parsed = JSON.parse(errorMsg) as { authorityPolicies?: unknown }
+      if (Array.isArray(parsed.authorityPolicies)) {
+        policies = parsed.authorityPolicies.filter((item): item is string => typeof item === "string")
+      }
+    } catch {
+      // keep the generic hint
+    }
+    return new CredentialError(
+      "Bailian permission denied",
+      policies.length ? `grant ${policies.join(", ")} in Bailian console` : "check Bailian account permissions",
+    )
   }
 }
 
@@ -173,7 +352,7 @@ async function requestAlibabaGateway(api: string, data: Record<string, unknown> 
         console: "ONE_CONSOLE",
         productCode: "p_efm",
         switchUserType: 3,
-        consoleSite: "QIANWENAI",
+        consoleSite: "BAILIAN_ALIYUN",
       },
     },
   }
@@ -182,11 +361,10 @@ async function requestAlibabaGateway(api: string, data: Record<string, unknown> 
     region: "cn-beijing",
   })
 
-  const response = await fetch(`${ALIBABA_CS_DATA_URL}/cli/api.json?${query}`, {
+  const response = await fetch(`${ALIBABA_BAILIAN_GATEWAY_URL}/cli/api.json?${query}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": ALIBABA_USER_AGENT,
       Authorization: `Bearer ${cliToken}`,
     },
     body,
@@ -213,6 +391,9 @@ async function requestAlibabaGateway(api: string, data: Record<string, unknown> 
   if (envelope?.success === false) {
     if (alibabaLoginError(envelope)) throw new GatewayLoginError("gateway login required")
     const code = typeof envelope.errorCode === "string" ? envelope.errorCode : "Alibaba gateway error"
+    const errorMsg = typeof envelope.errorMsg === "string" ? envelope.errorMsg : ""
+    const credentialError = gatewayCredentialError(code, errorMsg)
+    if (credentialError) throw credentialError
     throw new Error(code)
   }
 
@@ -225,8 +406,11 @@ async function requestAlibabaGateway(api: string, data: Record<string, unknown> 
   const business = (dataV2?.data ?? envelope?.data) as Record<string, unknown> | undefined
   if (business && typeof business === "object") {
     if (business.success === false) {
+      const code = typeof business.code === "string" ? business.code : "SUCCESS"
       if (alibabaLoginError(business)) throw new GatewayLoginError("gateway login required")
-      const code = typeof business.code === "string" ? business.code : "Alibaba API error"
+      const errorMsg = typeof business.msg === "string" ? business.msg : ""
+      const credentialError = gatewayCredentialError(code, errorMsg)
+      if (credentialError) throw credentialError
       throw new Error(code)
     }
     if ("data" in business) return business.data
@@ -237,11 +421,11 @@ async function requestAlibabaGateway(api: string, data: Record<string, unknown> 
 async function callAlibabaGateway<T>(
   api: string,
   data: Record<string, unknown> | undefined,
-  accessToken: string,
+  source: CliTokenSource,
 ): Promise<T> {
   let forceFresh = false
   for (let attempt = 0; attempt < 3; attempt++) {
-    const cliToken = await mintAlibabaCliToken(accessToken, forceFresh)
+    const cliToken = await getAlibabaCliToken(source, forceFresh)
     try {
       return (await requestAlibabaGateway(api, data, cliToken)) as T
     } catch (error) {
@@ -250,28 +434,37 @@ async function callAlibabaGateway<T>(
         await sleep(250 * (attempt + 1))
         continue
       }
-      if (error instanceof AuthError && attempt === 0) {
-        forceFresh = true
-        continue
-      }
       throw error
     }
   }
-  throw new AuthError("session expired")
+  throw new CredentialError("AK/SK session unavailable", "check workspace and RAM policy")
 }
 
-async function fetchAlibabaPlanLines(accessToken: string): Promise<string[]> {
+async function resolveAlibabaTokenSource(): Promise<CliTokenSource | undefined> {
+  const creds = await loadAliyunCredentials()
+  if (!creds) return undefined
+  const fingerprint = sha256Hex(`${creds.accessKeyId}:${creds.accessKeySecret}:${creds.securityToken ?? ""}`)
+  return {
+    cacheKey: `ak:${fingerprint}`,
+    mint: () => mintAlibabaCliTokenWithAksk(creds),
+  }
+}
+
+async function fetchAlibabaPlanLines(): Promise<string[]> {
+  const source = await resolveAlibabaTokenSource()
+  if (!source) throw new NotConfiguredError("not configured")
+
   const subscription = await callAlibabaGateway<AlibabaSubscription>(
     ALIBABA_PLAN_APIS.subscription,
     { commodityCode: ALIBABA_SOLO_COMMODITY },
-    accessToken,
+    source,
   )
   const quotaConfig = await callAlibabaGateway<AlibabaQuotaConfig>(
     ALIBABA_PLAN_APIS.quotaConfig,
     undefined,
-    accessToken,
+    source,
   )
-  const usage = await callAlibabaGateway<AlibabaUsage>(ALIBABA_PLAN_APIS.usage, undefined, accessToken)
+  const usage = await callAlibabaGateway<AlibabaUsage>(ALIBABA_PLAN_APIS.usage, undefined, source)
 
   if (!subscription || subscription.status !== "VALID" || !subscription.specCode) {
     return ["no active plan"]
@@ -328,34 +521,28 @@ async function fetchAlibabaPlanLines(accessToken: string): Promise<string[]> {
   return lines
 }
 
-export function AlibabaTokenPlanUsage(props: { context: Plugin.Context; auth: AlibabaAuthState }) {
+export function AlibabaTokenPlanUsage(props: { context: Plugin.Context }) {
   const context = props.context
   const theme = context.theme
   const [lines, setLines] = createSignal<string[]>(["loading…"])
 
   createEffect(() => {
-    const accessToken = props.auth.alibabaAccessToken
     let cancelled = false
     let timer: ReturnType<typeof setInterval> | undefined
     let lastGood: string[] | undefined
 
-    if (!accessToken) {
-      setLines(["not signed in", "run /provider-usage-login"])
-      return
-    }
-
-    setLines(["loading…"])
-
     const refresh = async () => {
       try {
-        const next = await fetchAlibabaPlanLines(accessToken)
+        const next = await fetchAlibabaPlanLines()
         if (cancelled) return
         lastGood = next
         setLines(next)
       } catch (error) {
         if (cancelled) return
-        if (error instanceof AuthError) {
-          setLines(["session expired", "run /provider-usage-login"])
+        if (error instanceof NotConfiguredError) {
+          setLines(["AK/SK not configured", "set ~/.secrets/aliyun-ak/sk"])
+        } else if (error instanceof CredentialError) {
+          setLines([error.message, error.hint])
         } else if (lastGood) {
           setLines(lastGood)
         } else {
@@ -381,115 +568,4 @@ export function AlibabaTokenPlanUsage(props: { context: Plugin.Context; auth: Al
       <For each={lines()}>{(line) => <text fg={theme.text.muted}>{line}</text>}</For>
     </box>
   )
-}
-
-function openBrowser(url: string) {
-  try {
-    let command = "xdg-open"
-    let args = [url]
-    if (process.platform === "darwin") command = "open"
-    if (process.platform === "win32") {
-      command = "cmd"
-      args = ["/c", "start", "", url]
-    }
-    const child = spawn(command, args, { detached: true, stdio: "ignore" })
-    child.on("error", () => {})
-    child.unref()
-  } catch {
-    // the dialog also shows the URL
-  }
-}
-
-async function postAlibabaAuth(path: string, params: URLSearchParams) {
-  const response = await fetch(`${ALIBABA_AUTH_URL}${path}?${params}`, {
-    method: "POST",
-    headers: { "User-Agent": ALIBABA_USER_AGENT, Accept: "application/json" },
-  })
-  const text = await response.text()
-  let payload: Record<string, any> | undefined
-  try {
-    payload = JSON.parse(text)
-  } catch {
-    payload = undefined
-  }
-  return { response, text, payload }
-}
-
-export async function beginAlibabaDeviceLogin(context: Plugin.Context) {
-  const verifier = randomBytes(32).toString("base64url")
-  const challenge = createHash("sha256").update(verifier).digest("base64url")
-  const clientID = randomUUID()
-
-  const code = await postAlibabaAuth(
-    "/cli/device/code",
-    new URLSearchParams({
-      client_id: clientID,
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-    }),
-  )
-  if (!code.response.ok || code.payload?.Success !== true || !code.payload?.Data) {
-    throw new Error(code.payload?.message ?? `Alibaba sign-in failed (${code.response.status})`)
-  }
-  const data = code.payload.Data as Record<string, unknown>
-  if (typeof data.Token !== "string" || typeof data.VerificationUrl !== "string") {
-    throw new Error("Alibaba sign-in returned an invalid response")
-  }
-
-  const token = data.Token
-  const url = data.VerificationUrl
-  const expiresIn = typeof data.ExpiresIn === "number" ? data.ExpiresIn : 300
-  let interval = (typeof data.Interval === "number" ? data.Interval : 5) * 1000
-  const deadline = Date.now() + expiresIn * 1000
-
-  openBrowser(url)
-  void context.ui.dialog
-    .alert({
-      title: "Sign in to Alibaba Token Plan",
-      message: `Approve the sign-in in your browser, or open this URL:\n\n${url}\n\nWaiting for authorization…`,
-    })
-    .catch(() => {})
-
-  try {
-    while (Date.now() < deadline) {
-      await sleep(Math.max(1000, interval))
-      const poll = await postAlibabaAuth(
-        "/cli/device/token",
-        new URLSearchParams({ client_id: clientID, token, code_verifier: verifier }),
-      )
-      if (!poll.response.ok) {
-        if (/expired/i.test(poll.text)) throw new Error("sign-in code expired")
-        if (/access_denied/i.test(poll.text)) throw new Error("sign-in was denied")
-        if (/slow_down/i.test(poll.text)) {
-          interval += 2000
-          continue
-        }
-        throw new Error(`Alibaba sign-in failed (${poll.response.status})`)
-      }
-
-      const payload = poll.payload
-      const status = String(payload?.Data?.Status ?? payload?.status ?? "authorization_pending").toLowerCase()
-      if (status === "slow_down") {
-        interval += 2000
-        continue
-      }
-      if (status === "expired_token") throw new Error("sign-in code expired")
-      if (status === "access_denied") throw new Error("sign-in was denied")
-      if (status !== "complete") continue
-
-      const credentials = payload?.Data?.Credentials ?? payload?.credentials
-      const accessToken = credentials?.AccessToken ?? credentials?.access_token
-      if (typeof accessToken !== "string" || !accessToken) {
-        throw new Error("Alibaba sign-in returned no access token")
-      }
-      const user = credentials?.User ?? credentials?.user
-      const expiresAt = credentials?.ExpireTime ?? credentials?.expire_time ?? ""
-      const identity = [user?.Email, user?.AliyunId, user?.Organization, user?.email, user?.aliyunId, user?.organization]
-        .find((value): value is string => typeof value === "string" && value.length > 0)
-      return { accessToken, expiresAt: typeof expiresAt === "string" ? expiresAt : "", identity: identity ?? "" }
-    }
-    throw new Error("sign-in timed out")
-  } finally {
-    context.ui.dialog.clear()
-  }
 }
